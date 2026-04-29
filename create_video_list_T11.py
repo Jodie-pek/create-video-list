@@ -62,6 +62,7 @@ VALID_CMS = ["1evel Asian", "YB Media"]
 # 临时/报错文件
 temp_file = "补充查询.xlsx"  # 存放需要补全的视频ID
 deleted_video_file = "视频已删除.txt"  # 无法查询到时长的视频ID报错文件
+ungroup_report_file = "不加分组频道异常报告.txt"  # 频道分组检查异常报告
 # 分组关键词配置
 UNGROUP_KEYWORD = "！不加分组"  # 不加分组（仅folder1/folder2使用，已不再生成TXT）
 IGNORE_KEYWORD  = "！已删除"    # 已删除（全部忽略，不生成TXT）
@@ -102,14 +103,14 @@ def format_date_to_beijing_time(date_str):
     """
     将API返回的UTC时间（2026-02-03T12:30:45Z）转为北京时间（UTC+8）
     输出格式：YYYY-MM-DD HH:MM:SS
-    空值/无效值返回"无发布时间"
+    空值/无效值返回空字符串（留空以便下次运行继续补充查询）
     """
     # 第一步：优先处理所有空值类型（解决NA布尔值模糊问题）
     if pd.isna(date_str):  # 先判断是否为NA/NaN，避免布尔值模糊
-        return "无发布时间"
+        return ""
     # 第二步：处理空字符串/无效字符串
     if not date_str or str(date_str).strip() in ["无发布时间", "", "None"]:
-        return "无发布时间"
+        return ""
     
     raw_str = str(date_str).strip()
     # 处理API返回的ISO格式（2026-02-03T12:30:45Z）
@@ -480,7 +481,7 @@ def generate_kunlun_video_file(df_combined):
 
 # -------------------------- 主程序 --------------------------
 def main():
-    print("===== 开始执行：分组视频列表处理程序 V4.3（三个文件夹都包含！不加分组） =====")
+    print("===== 开始执行：分组视频列表处理程序 V4.4（频道检查仅近2月+未查到留空+异常报告） =====")
     # 步骤1：读取主文件和匹配表
     print("\n🔍 读取主文件和分组匹配表...")
     main_sheets = pd.read_excel(
@@ -544,7 +545,11 @@ def main():
         print("✅ 新表分组无空的加入分组，无需补全")
 
     # API查询补全数据（修复NA判断）
-    need_query_mask = (new_sheet["时长"] == "") | (new_sheet["视频名称"] == "") | (new_sheet["上线日期"] == "") | pd.isna(new_sheet["上线日期"])
+    need_query_mask = (
+        (new_sheet["时长"] == "") |
+        (new_sheet["视频名称"] == "") | (new_sheet["视频名称"] == "无标题") |
+        (new_sheet["上线日期"] == "") | (new_sheet["上线日期"] == "无发布时间") | pd.isna(new_sheet["上线日期"])
+    )
     need_query_df = new_sheet[need_query_mask][["视频ID"]].dropna()
     need_query_ids = need_query_df["视频ID"].astype(str).tolist()
     need_query_ids = [vid.strip() for vid in need_query_ids if vid.strip()]
@@ -596,18 +601,60 @@ def main():
     df_combined = df_combined[df_combined["CMS"].isin(VALID_CMS)]
     print(f"✅ 数据合并完成，有效CMS数据总行数：{len(df_combined)}")
 
-    # 步骤3b：不加分组频道覆盖（频道ID在不加分组列表中的视频，分组设为！不加分组）
+    # 步骤3b：不加分组频道检查（仅检查最近两个自然月，不直接修改数据，生成报告文件）
     ungroup_cids = load_ungroup_channel_ids()
     if ungroup_cids and "频道ID" in df_combined.columns:
-        mask = df_combined["频道ID"].astype(str).str.strip().isin(ungroup_cids)
-        override_count = mask.sum()
-        if override_count > 0:
-            df_combined.loc[mask, "加入分组"] = UNGROUP_KEYWORD
-            print(f"✅ 不加分组频道覆盖：{override_count}条视频的分组设为「{UNGROUP_KEYWORD}」")
-            for sheet_name in main_sheets:
-                if "频道ID" in main_sheets[sheet_name].columns:
-                    sheet_mask = main_sheets[sheet_name]["频道ID"].astype(str).str.strip().isin(ungroup_cids)
-                    main_sheets[sheet_name].loc[sheet_mask, "加入分组"] = UNGROUP_KEYWORD
+        today = datetime.now()
+        if today.month <= 1:
+            cutoff_date = datetime(today.year - 1, 12, 1)
+        else:
+            cutoff_date = datetime(today.year, today.month - 1, 1)
+        cutoff_str = cutoff_date.strftime("%Y-%m-%d")
+        print(f"📅 不加分组频道检查范围：{cutoff_str} 起（最近两个自然月）")
+
+        def _is_recent(date_str):
+            if pd.isna(date_str) or not date_str or str(date_str).strip() in ["", "无发布时间"]:
+                return True
+            try:
+                return str(date_str).strip()[:10] >= cutoff_str
+            except Exception:
+                return True
+
+        channel_mask = df_combined["频道ID"].astype(str).str.strip().isin(ungroup_cids)
+        recent_mask = df_combined["上线日期"].apply(_is_recent)
+        already_ungroup = df_combined["加入分组"].fillna("").astype(str).str.strip() == UNGROUP_KEYWORD
+        problem_mask = channel_mask & recent_mask & ~already_ungroup
+        skipped_count = (channel_mask & ~recent_mask).sum()
+
+        problem_df = df_combined[problem_mask]
+        if len(problem_df) > 0:
+            report_lines = [
+                f"不加分组频道异常报告（检查范围：{cutoff_str} 起，最近两个自然月）",
+                f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                f"发现 {len(problem_df)} 条视频的频道属于「不加分组」频道，但当前分组不是「{UNGROUP_KEYWORD}」：",
+                "-" * 80,
+            ]
+            for _, row in problem_df.iterrows():
+                vid = str(row.get("视频ID", "")).strip()
+                cid = str(row.get("频道ID", "")).strip()
+                group = str(row.get("加入分组", "")).strip()
+                date = str(row.get("上线日期", "")).strip()
+                sheet = str(row.get("sheet来源", "")).strip()
+                report_lines.append(
+                    f"视频ID: {vid} | 频道ID: {cid} | 当前分组: {group} | 上线日期: {date} | 来源: {sheet}"
+                )
+            report_lines.append("-" * 80)
+            report_lines.append(f"请检查以上视频并手动修改分组为「{UNGROUP_KEYWORD}」或确认当前分组正确。")
+            with open(ungroup_report_file, "w", encoding="utf-8") as f:
+                f.write("\n".join(report_lines))
+            print(f"⚠️  发现{len(problem_df)}条分组异常，已生成报告：{ungroup_report_file}")
+        else:
+            correct_count = (channel_mask & recent_mask & already_ungroup).sum()
+            print(f"✅ 近期视频频道检查通过（{correct_count}条已正确标记为{UNGROUP_KEYWORD}）")
+            if os.path.exists(ungroup_report_file):
+                os.remove(ungroup_report_file)
+        if skipped_count > 0:
+            print(f"⏭️  跳过{skipped_count}条既往视频（{cutoff_str}之前发布），保持原分组不检查")
 
     # 步骤4：生成分组文件夹+TXT（三个文件夹都包含！不加分组）
     generate_group_folders(df_combined)
@@ -649,7 +696,9 @@ def main():
     print("2. ✅ folder3 仅生成#片单分组TXT")
     print("   不含「！又删除」「！不加分组」「！已删除」")
     print("3. ✅ UTC时间完整转为北京时间，保留日期+时间")
+    print("   未查询到的发布时间和视频标题留空，下次运行继续补充查询")
     print(f"4. ✅ 昆仑视频分频道文件 → {KL_FOLDER}/{KL_VIDEO_FILE}")
+    print(f"5. ✅ 不加分组频道检查仅近2个自然月，异常输出到 {ungroup_report_file}")
     print("="*60)
 
 # 程序入口
